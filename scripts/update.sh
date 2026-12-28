@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-2.0-or-later
 #
-# Busca versiones nuevas y deja upstream.env en la combinación más reciente que
-# se puede fusionar. Escribe en $REPORT las que tuvieron conflictos.
+# Looks for new versions and leaves upstream.env at the newest combination that
+# merges. Writes the ones that conflicted to $REPORT.
 #
-# La base comunitaria solo se actualiza con INCLUDE_BASE=true: es código de un
-# tercero que se publicaría con la firma de este repositorio, y conviene mirarlo.
+# The community base is only updated with INCLUDE_BASE=true: it is third-party
+# code that would go out under this repository's signature, so look at it first.
 set -euo pipefail
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -22,7 +22,7 @@ latest_tag() {
 }
 branch_head() { git ls-remote "$1" "refs/heads/$2" | cut -f1; }
 
-# try NOMBRE CLAVE=VALOR...  -> cambia upstream.env si la combinación funciona.
+# try NAME KEY=VALUE...  -> updates upstream.env if the combination works.
 try() {
   local what=$1 pair status=0
   shift
@@ -34,11 +34,11 @@ try() {
   "$root/scripts/prepare_source.sh" "$work/src" "$work/candidate.env" 2>"$work/log" || status=$?
   if [ $status -eq 0 ]; then
     cp "$work/candidate.env" "$root/upstream.env"
-    echo "actualizado: $what" >&2
+    echo "updated: $what" >&2
   else
-    echo "no se pudo: $what (código $status)" >&2
+    echo "failed: $what (exit $status)" >&2
     tail -20 "$work/log" >&2
-    # 3 = la rama oficial ya va por una versión alfa. Es lo normal, no un fallo.
+    # 3 = the official branch has moved on to an alpha. Normal, not a failure.
     if [ $status -ne 3 ]; then
       { echo "### $what"; echo '```'; tail -20 "$work/log"; echo '```'; } >>"$REPORT"
     fi
@@ -54,14 +54,14 @@ fi
 
 official=$(branch_head "$BLENDER_REPO" "$OFFICIAL_BRANCH")
 if [ -n "$official" ] && [ "$official" != "$OFFICIAL_COMMIT" ]; then
-  try "rama oficial de Android ${official:0:10}" "OFFICIAL_COMMIT=$official"
+  try "official Android branch ${official:0:10}" "OFFICIAL_COMMIT=$official"
 fi
 
 base=$(branch_head "$BASE_REPO" "$BASE_BRANCH")
 if [ -n "$base" ] && [ "$base" != "$BASE_COMMIT" ]; then
   if [ "${INCLUDE_BASE:-false}" = true ]; then
-    try "base comunitaria ${base:0:10}" "BASE_COMMIT=$base"
+    try "community base ${base:0:10}" "BASE_COMMIT=$base"
   else
-    echo "hay una base comunitaria más nueva (${base:0:10}); usa INCLUDE_BASE=true" >&2
+    echo "there is a newer community base (${base:0:10}); use INCLUDE_BASE=true" >&2
   fi
 fi

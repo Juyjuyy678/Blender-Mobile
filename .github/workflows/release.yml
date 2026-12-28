@@ -1,7 +1,7 @@
-name: Compilar y publicar
+name: Build and release
 
-# Cada cambio de versión, parche o script produce una release. Los cambios de
-# versión los hace update.yml, que arranca este flujo al terminar.
+# Every change to the version, patches or scripts makes a release. Version changes
+# come from update.yml, which starts this workflow when it is done.
 on:
   push:
     branches: [main]
@@ -14,7 +14,7 @@ on:
   workflow_dispatch:
     inputs:
       publish:
-        description: Publicar la release (si no, solo compila)
+        description: Publish the release (otherwise only build)
         type: boolean
         default: true
 
@@ -26,8 +26,8 @@ permissions:
   contents: read
 
 jobs:
-  # Corre código de terceros, así que no recibe la llave de firma ni puede
-  # escribir en el repositorio.
+  # Runs third-party code, so it gets neither the signing key nor write access
+  # to the repository.
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 355
@@ -42,7 +42,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Número de versión
+      - name: Version number
         id: version
         run: |
           source upstream.env
@@ -50,7 +50,7 @@ jobs:
           last=$(git ls-remote --tags origin "refs/tags/v$version-android.*" |
             sed -nE 's/.*-android\.([0-9]+)$/\1/p' | sort -n | tail -1)
           number=$(( ${last:-0} + 1 ))
-          [ "$number" -le 99 ] || { echo "::error::99 releases de $version es el máximo"; exit 1; }
+          [ "$number" -le 99 ] || { echo "::error::99 releases of $version is the maximum"; exit 1; }
           {
             echo "version=$version"
             echo "number=$number"
@@ -58,7 +58,7 @@ jobs:
             echo "ndk=$NDK_VERSION"
           } | tee -a "$GITHUB_OUTPUT"
 
-      - name: Espacio en disco
+      - name: Free disk space
         run: |
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/share/swift \
             /usr/local/share/powershell /opt/hostedtoolcache/CodeQL || true
@@ -71,7 +71,7 @@ jobs:
           distribution: temurin
           java-version: '21'
 
-      - name: Herramientas
+      - name: Tools
         env:
           NDK: ${{ steps.version.outputs.ndk }}
         run: |
@@ -92,12 +92,12 @@ jobs:
           key: ccache-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: ccache-
 
-      - name: Código fuente
+      - name: Source code
         run: scripts/prepare_source.sh "$WORK/blender"
 
-      - name: Compilar
-        # Menos que el límite del trabajo: si no alcanza el tiempo, la caché se
-        # guarda igual y el siguiente intento sigue desde ahí.
+      - name: Build
+        # Less than the job limit: if time runs out the cache is still saved and
+        # the next attempt continues from there.
         timeout-minutes: 320
         env:
           OBLENDER_BUILD: ${{ steps.version.outputs.number }}
@@ -112,7 +112,7 @@ jobs:
           path: ${{ env.CCACHE_DIR }}
           key: ccache-${{ github.run_id }}-${{ github.run_attempt }}
 
-      - name: Comprobar el APK
+      - name: Verify the APK
         env:
           NUMBER: ${{ steps.version.outputs.number }}
           VERSION: ${{ steps.version.outputs.version }}
@@ -128,7 +128,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
-          name: registros
+          name: logs
           path: |
             ${{ env.WORK }}/build/CMakeCache.txt
             ${{ env.WORK }}/build/CMakeFiles/CMakeConfigureLog.yaml
@@ -151,7 +151,7 @@ jobs:
         with:
           name: apk
 
-      - name: Firmar
+      - name: Sign
         id: sign
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
@@ -162,15 +162,15 @@ jobs:
           ks="$RUNNER_TEMP/release.keystore"
           trap 'rm -f "$ks"' EXIT
           if [ -n "$KEYSTORE_BASE64" ]; then
-            [ -n "$KEYSTORE_PASSWORD" ] || { echo "::error::falta el secreto KEYSTORE_PASSWORD"; exit 1; }
+            [ -n "$KEYSTORE_PASSWORD" ] || { echo "::error::the KEYSTORE_PASSWORD secret is missing"; exit 1; }
             base64 -d <<<"$KEYSTORE_BASE64" > "$ks"
             stable=true
           else
-            echo "::warning::Sin KEYSTORE_BASE64: se firma con una llave temporal y se publica como prueba"
+            echo "::warning::No KEYSTORE_BASE64: signing with a temporary key and publishing as a pre-release"
             KEYSTORE_PASSWORD=$(openssl rand -hex 16)
             export KEYSTORE_PASSWORD
             keytool -genkeypair -keystore "$ks" -storepass:env KEYSTORE_PASSWORD \
-              -alias oblender -keyalg RSA -keysize 4096 -validity 10000 -dname "CN=OBlender (temporal)"
+              -alias oblender -keyalg RSA -keysize 4096 -validity 10000 -dname "CN=OBlender (temporary)"
             stable=false
           fi
           "$tools/zipalign" -f -p 4 unsigned.apk "$apk"
@@ -179,24 +179,24 @@ jobs:
           sha256sum "$apk" | tee "$apk.sha256"
           { echo "apk=$apk"; echo "stable=$stable"; } >> "$GITHUB_OUTPUT"
 
-      - name: Publicar
+      - name: Publish
         env:
           APK: ${{ steps.sign.outputs.apk }}
           STABLE: ${{ steps.sign.outputs.stable }}
         run: |
           source upstream.env
           {
-            echo "Blender **$VERSION** para Android 10 o posterior, arm64, con Vulkan. Compilación no oficial."
+            echo "Blender **$VERSION** for Android 10 or later, arm64, with Vulkan. Unofficial build."
             echo
             if [ "$STABLE" != true ]; then
-              echo "> **Versión de prueba.** Está firmada con una llave temporal: para pasar a otra versión hay que desinstalarla antes, y eso borra lo que solo esté guardado dentro de la app."
+              echo "> **Test build.** It is signed with a temporary key: moving to another version means uninstalling this one first, which deletes anything saved only inside the app."
               echo
             fi
-            echo "**Código fuente:** este repositorio en \`$GITHUB_SHA\`, que combina [${BASE_COMMIT:0:10}](${BASE_REPO%.git}/commit/$BASE_COMMIT), Blender [$BLENDER_TAG](${BLENDER_REPO%.git}/commit/$BLENDER_TAG_COMMIT) y la rama oficial de Android en [${OFFICIAL_COMMIT:0:10}](${BLENDER_REPO%.git}/commit/$OFFICIAL_COMMIT)."
+            echo "**Source code:** this repository at \`$GITHUB_SHA\`, which combines [${BASE_COMMIT:0:10}](${BASE_REPO%.git}/commit/$BASE_COMMIT), Blender [$BLENDER_TAG](${BLENDER_REPO%.git}/commit/$BLENDER_TAG_COMMIT) and the official Android branch at [${OFFICIAL_COMMIT:0:10}](${BLENDER_REPO%.git}/commit/$OFFICIAL_COMMIT)."
             echo
             echo "SHA-256: \`$(cut -d' ' -f1 "$APK.sha256")\`"
             echo
-            echo "### Cambios"
+            echo "### Changes"
           } > notes.md
           args=(--title "OBlender $VERSION (${TAG##*-})" --notes-file notes.md --generate-notes --target "$GITHUB_SHA")
           [ "$STABLE" = true ] || args+=(--prerelease)

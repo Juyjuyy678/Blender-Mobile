@@ -1,4 +1,4 @@
-name: Buscar versiones nuevas
+name: Check for new versions
 
 on:
   schedule:
@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       include_base:
-        description: Actualizar también la base comunitaria (revisa antes sus cambios)
+        description: Also update the community base (review its changes first)
         type: boolean
         default: false
 
@@ -15,9 +15,9 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  contents: write   # guardar upstream.env
-  actions: write    # arrancar release.yml
-  issues: write     # avisar de conflictos
+  contents: write   # save upstream.env
+  actions: write    # start release.yml
+  issues: write     # report conflicts
 
 jobs:
   update:
@@ -30,33 +30,33 @@ jobs:
         with:
           ref: main
 
-      - name: Probar las versiones nuevas
+      - name: Try the new versions
         env:
           INCLUDE_BASE: ${{ inputs.include_base || false }}
           REPORT: ${{ runner.temp }}/report.md
         run: scripts/update.sh
 
-      - name: Guardar y compilar
+      - name: Save and build
         run: |
           if git diff --quiet -- upstream.env; then
-            echo "No hay nada nuevo que se pueda usar."
+            echo "Nothing new that can be used."
             exit 0
           fi
           source upstream.env
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git commit -m "Actualizar a Blender $BLENDER_TAG (oficial ${OFFICIAL_COMMIT:0:10}, base ${BASE_COMMIT:0:10})" -- upstream.env
+          git commit -m "Update to Blender $BLENDER_TAG (official ${OFFICIAL_COMMIT:0:10}, base ${BASE_COMMIT:0:10})" -- upstream.env
           git push origin HEAD:main
-          # Un push hecho con este token no dispara otros flujos.
+          # A push made with this token does not trigger other workflows.
           gh workflow run release.yml --ref main -f publish=true
 
-      - name: Avisar de conflictos
+      - name: Report conflicts
         if: always()
         env:
           REPORT: ${{ runner.temp }}/report.md
         run: |
           [ -s "$REPORT" ] || exit 0
-          title="Hay una versión nueva que necesita arreglo manual"
+          title="A new version needs a manual fix"
           open=$(gh issue list --state open --search "in:title \"$title\"" --json number --jq '.[0].number // empty')
           if [ -z "$open" ]; then
             gh issue create --title "$title" --body-file "$REPORT"
