@@ -1,0 +1,203 @@
+name: Compilar y publicar
+
+# Cada cambio de versión, parche o script produce una release. Los cambios de
+# versión los hace update.yml, que arranca este flujo al terminar.
+on:
+  push:
+    branches: [main]
+    paths:
+      - upstream.env
+      - patches/**
+      - rr-cache/**
+      - scripts/**
+      - .github/workflows/release.yml
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publicar la release (si no, solo compila)
+        type: boolean
+        default: true
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  # Corre código de terceros, así que no recibe la llave de firma ni puede
+  # escribir en el repositorio.
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      version: ${{ steps.version.outputs.version }}
+      number: ${{ steps.version.outputs.number }}
+    env:
+      WORK: /mnt/oblender
+      CCACHE_DIR: /mnt/oblender/ccache
+      CCACHE_MAXSIZE: 5G
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Número de versión
+        id: version
+        run: |
+          source upstream.env
+          version=${BLENDER_TAG#v}
+          last=$(git ls-remote --tags origin "refs/tags/v$version-android.*" |
+            sed -nE 's/.*-android\.([0-9]+)$/\1/p' | sort -n | tail -1)
+          number=$(( ${last:-0} + 1 ))
+          [ "$number" -le 99 ] || { echo "::error::99 releases de $version es el máximo"; exit 1; }
+          {
+            echo "version=$version"
+            echo "number=$number"
+            echo "tag=v$version-android.$number"
+            echo "ndk=$NDK_VERSION"
+          } | tee -a "$GITHUB_OUTPUT"
+
+      - name: Espacio en disco
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/share/swift \
+            /usr/local/share/powershell /opt/hostedtoolcache/CodeQL || true
+          sudo mkdir -p "$WORK"
+          sudo chown "$USER" "$WORK"
+          df -h / /mnt
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Herramientas
+        env:
+          NDK: ${{ steps.version.outputs.ndk }}
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends \
+            ninja-build ccache git-lfs gcc-14 g++-14 patch
+          git lfs install --skip-repo
+          ndk="$ANDROID_HOME/ndk/$NDK"
+          if [ ! -f "$ndk/source.properties" ]; then
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$NDK" >/dev/null || true
+          fi
+          grep Pkg.Revision "$ndk/source.properties"
+          echo "ANDROID_NDK_ROOT=$ndk" >> "$GITHUB_ENV"
+
+      - uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ccache-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ccache-
+
+      - name: Código fuente
+        run: scripts/prepare_source.sh "$WORK/blender"
+
+      - name: Compilar
+        # Menos que el límite del trabajo: si no alcanza el tiempo, la caché se
+        # guarda igual y el siguiente intento sigue desde ahí.
+        timeout-minutes: 320
+        env:
+          OBLENDER_BUILD: ${{ steps.version.outputs.number }}
+        run: |
+          ccache -z
+          scripts/build_apk.sh "$WORK/blender" "$WORK/build" "$WORK/out/unsigned.apk"
+          ccache -s
+
+      - uses: actions/cache/save@v4
+        if: always()
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ccache-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Comprobar el APK
+        env:
+          NUMBER: ${{ steps.version.outputs.number }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: scripts/verify_apk.sh "$WORK/out/unsigned.apk" "$NUMBER" "$VERSION"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apk
+          path: ${{ env.WORK }}/out/unsigned.apk
+          compression-level: 0
+          retention-days: 7
+
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: registros
+          path: |
+            ${{ env.WORK }}/build/CMakeCache.txt
+            ${{ env.WORK }}/build/CMakeFiles/CMakeConfigureLog.yaml
+          if-no-files-found: ignore
+
+  publish:
+    needs: build
+    if: github.event_name == 'push' || inputs.publish
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.build.outputs.tag }}
+      VERSION: ${{ needs.build.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: apk
+
+      - name: Firmar
+        id: sign
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: |
+          tools=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1 | xargs dirname)
+          apk="OBlender-$VERSION-${TAG##*-}-arm64.apk"
+          ks="$RUNNER_TEMP/release.keystore"
+          trap 'rm -f "$ks"' EXIT
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            [ -n "$KEYSTORE_PASSWORD" ] || { echo "::error::falta el secreto KEYSTORE_PASSWORD"; exit 1; }
+            base64 -d <<<"$KEYSTORE_BASE64" > "$ks"
+            stable=true
+          else
+            echo "::warning::Sin KEYSTORE_BASE64: se firma con una llave temporal y se publica como prueba"
+            KEYSTORE_PASSWORD=$(openssl rand -hex 16)
+            export KEYSTORE_PASSWORD
+            keytool -genkeypair -keystore "$ks" -storepass:env KEYSTORE_PASSWORD \
+              -alias oblender -keyalg RSA -keysize 4096 -validity 10000 -dname "CN=OBlender (temporal)"
+            stable=false
+          fi
+          "$tools/zipalign" -f -p 4 unsigned.apk "$apk"
+          "$tools/apksigner" sign --ks "$ks" --ks-pass env:KEYSTORE_PASSWORD "$apk"
+          "$tools/apksigner" verify --print-certs "$apk" | tee cert.txt
+          sha256sum "$apk" | tee "$apk.sha256"
+          { echo "apk=$apk"; echo "stable=$stable"; } >> "$GITHUB_OUTPUT"
+
+      - name: Publicar
+        env:
+          APK: ${{ steps.sign.outputs.apk }}
+          STABLE: ${{ steps.sign.outputs.stable }}
+        run: |
+          source upstream.env
+          {
+            echo "Blender **$VERSION** para Android 10 o posterior, arm64, con Vulkan. Compilación no oficial."
+            echo
+            if [ "$STABLE" != true ]; then
+              echo "> **Versión de prueba.** Está firmada con una llave temporal: para pasar a otra versión hay que desinstalarla antes, y eso borra lo que solo esté guardado dentro de la app."
+              echo
+            fi
+            echo "**Código fuente:** este repositorio en \`$GITHUB_SHA\`, que combina [${BASE_COMMIT:0:10}](${BASE_REPO%.git}/commit/$BASE_COMMIT), Blender [$BLENDER_TAG](${BLENDER_REPO%.git}/commit/$BLENDER_TAG_COMMIT) y la rama oficial de Android en [${OFFICIAL_COMMIT:0:10}](${BLENDER_REPO%.git}/commit/$OFFICIAL_COMMIT)."
+            echo
+            echo "SHA-256: \`$(cut -d' ' -f1 "$APK.sha256")\`"
+            echo
+            echo "### Cambios"
+          } > notes.md
+          args=(--title "OBlender $VERSION (${TAG##*-})" --notes-file notes.md --generate-notes --target "$GITHUB_SHA")
+          [ "$STABLE" = true ] || args+=(--prerelease)
+          gh release create "$TAG" "$APK" "$APK.sha256" "${args[@]}"

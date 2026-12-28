@@ -1,0 +1,65 @@
+name: Buscar versiones nuevas
+
+on:
+  schedule:
+    - cron: '23 9 * * *'
+  workflow_dispatch:
+    inputs:
+      include_base:
+        description: Actualizar también la base comunitaria (revisa antes sus cambios)
+        type: boolean
+        default: false
+
+concurrency:
+  group: update
+  cancel-in-progress: false
+
+permissions:
+  contents: write   # guardar upstream.env
+  actions: write    # arrancar release.yml
+  issues: write     # avisar de conflictos
+
+jobs:
+  update:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Probar las versiones nuevas
+        env:
+          INCLUDE_BASE: ${{ inputs.include_base || false }}
+          REPORT: ${{ runner.temp }}/report.md
+        run: scripts/update.sh
+
+      - name: Guardar y compilar
+        run: |
+          if git diff --quiet -- upstream.env; then
+            echo "No hay nada nuevo que se pueda usar."
+            exit 0
+          fi
+          source upstream.env
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Actualizar a Blender $BLENDER_TAG (oficial ${OFFICIAL_COMMIT:0:10}, base ${BASE_COMMIT:0:10})" -- upstream.env
+          git push origin HEAD:main
+          # Un push hecho con este token no dispara otros flujos.
+          gh workflow run release.yml --ref main -f publish=true
+
+      - name: Avisar de conflictos
+        if: always()
+        env:
+          REPORT: ${{ runner.temp }}/report.md
+        run: |
+          [ -s "$REPORT" ] || exit 0
+          title="Hay una versión nueva que necesita arreglo manual"
+          open=$(gh issue list --state open --search "in:title \"$title\"" --json number --jq '.[0].number // empty')
+          if [ -z "$open" ]; then
+            gh issue create --title "$title" --body-file "$REPORT"
+          elif [ "$(gh issue view "$open" --json body --jq .body)" != "$(cat "$REPORT")" ]; then
+            gh issue edit "$open" --body-file "$REPORT"
+          fi

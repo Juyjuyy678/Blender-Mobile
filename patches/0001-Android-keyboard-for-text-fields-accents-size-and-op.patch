@@ -1,0 +1,552 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 28 Dec 2026 13:28:13 -0700
+Subject: [PATCH 1/2] Android: keyboard for text fields, accents, size and
+ opacity, long press as right click
+
+A tap on a text field showed no keyboard: the SDL backend never implemented
+popupOnScreenKeyboard. Blender's own keyboard now opens with the field and closes with it,
+unless a hardware keyboard is attached. It gains an accents layer and two buttons that step
+its height and its opacity.
+
+A finger held still for half a second is a right click again. That was lost with the move from
+NativeActivity to SDL, and with it the context menus and the tool variants.
+---
+ intern/ghost/intern/GHOST_SystemSDL.cc        |  88 ++++++++++
+ intern/ghost/intern/GHOST_SystemSDL.hh        |  12 ++
+ .../editors/interface/interface_handlers.cc   |  14 +-
+ source/blender/windowmanager/WM_api.hh        |   8 +
+ .../intern/wm_virtual_keyboard.cc             | 159 ++++++++++++++++--
+ 5 files changed, 268 insertions(+), 13 deletions(-)
+
+diff --git a/intern/ghost/intern/GHOST_SystemSDL.cc b/intern/ghost/intern/GHOST_SystemSDL.cc
+index 3ea95ca2..e3f7b08c 100644
+--- a/intern/ghost/intern/GHOST_SystemSDL.cc
++++ b/intern/ghost/intern/GHOST_SystemSDL.cc
+@@ -32,6 +32,10 @@
+ #include "GHOST_EventTrackpad.hh"
+ #include "GHOST_EventWheel.hh"
+ 
++#ifdef __ANDROID__
++#  include <jni.h>
++#endif
++
+ GHOST_SystemSDL::GHOST_SystemSDL() : GHOST_System()
+ {
+ #ifdef __ANDROID__
+@@ -546,6 +550,54 @@ static SDL_Window *SDL_GetWindowFromID_fallback(SDL_WindowID id)
+ }
+ 
+ #ifdef __ANDROID__
++/** Time a finger has to rest on one spot to count as a right click. */
++static constexpr uint64_t touch_long_press_ms = 500;
++
++bool GHOST_SystemSDL::touchLongPressCheck()
++{
++  /* #TouchGestureMode::TapPending ends as soon as the finger travels past the drag threshold or a
++   * second one lands, so still being in it means a single finger that has not moved. */
++  if (touch_gesture_mode_ != TouchGestureMode::TapPending || active_touches_.size() != 1) {
++    return false;
++  }
++  const uint64_t event_ms = getMilliSeconds();
++  if (event_ms < multi_finger_tap_start_time_ms_ + touch_long_press_ms) {
++    return false;
++  }
++  GHOST_WindowSDL *window = findGhostWindow(
++      SDL_GetWindowFromID_fallback(primary_touch_window_id_));
++  if (window == nullptr) {
++    return false;
++  }
++
++  pushEvent(std::make_unique<GHOST_EventCursor>(event_ms,
++                                                GHOST_kEventCursorMove,
++                                                window,
++                                                touch_cursor_x_,
++                                                touch_cursor_y_,
++                                                GHOST_TABLET_DATA_NONE,
++                                                false,
++                                                touch_cursor_x_,
++                                                touch_cursor_y_,
++                                                true));
++  for (const GHOST_TEventType type : {GHOST_kEventButtonDown, GHOST_kEventButtonUp}) {
++    pushEvent(std::make_unique<GHOST_EventButton>(event_ms,
++                                                  type,
++                                                  window,
++                                                  GHOST_kButtonMaskRight,
++                                                  GHOST_TABLET_DATA_NONE,
++                                                  true,
++                                                  false,
++                                                  touch_cursor_x_,
++                                                  touch_cursor_y_));
++  }
++  pushEvent(std::make_unique<GHOST_Event>(event_ms, GHOST_kEventCursorHoverClear, window));
++
++  /* The rest of this contact, lifting the finger included, must not click what just opened. */
++  touch_gesture_mode_ = TouchGestureMode::Suppressed;
++  return true;
++}
++
+ void GHOST_SystemSDL::processTouchEvent(const SDL_TouchFingerEvent &sdl_sub_evt)
+ {
+   /* SDL identifies touch events synthesized from pen and mouse input explicitly. Their original
+@@ -1474,6 +1526,12 @@ bool GHOST_SystemSDL::processEvents(bool waitForEvent)
+     if (waitForEvent && dirty_windows_.empty() && !SDL_HasEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST))
+     {
+       uint64_t next = timerMgr->nextFireTime();
++#ifdef __ANDROID__
++      /* A finger held still sends no events, so wake up in time for the long press. */
++      if (touch_gesture_mode_ == TouchGestureMode::TapPending) {
++        next = std::min(next, multi_finger_tap_start_time_ms_ + touch_long_press_ms);
++      }
++#endif
+ 
+       if (next == GHOST_kFireTimeNever) {
+         SDL_WaitEventTimeout(nullptr, -1);
+@@ -1499,6 +1557,13 @@ bool GHOST_SystemSDL::processEvents(bool waitForEvent)
+       anyProcessed = true;
+     }
+ 
++#ifdef __ANDROID__
++    /* After the queue is drained: a release that is already waiting there makes it a tap. */
++    if (touchLongPressCheck()) {
++      anyProcessed = true;
++    }
++#endif
++
+     if (generateWindowExposeEvents()) {
+       anyProcessed = true;
+     }
+@@ -1602,6 +1667,29 @@ uint64_t GHOST_SystemSDL::getMilliSeconds() const
+ }
+ 
+ #ifdef __ANDROID__
++GHOST_TSuccess GHOST_SystemSDL::popupOnScreenKeyboard(GHOST_IWindow * /*window*/)
++{
++  /* #SDL_HasKeyboard always reports false on Android, so ask the activity. */
++  JNIEnv *env = static_cast<JNIEnv *>(SDL_GetAndroidJNIEnv());
++  jobject activity = static_cast<jobject>(SDL_GetAndroidActivity());
++  if (env == nullptr || activity == nullptr) {
++    return GHOST_kFailure;
++  }
++  jclass activity_class = env->GetObjectClass(activity);
++  jmethodID method = env->GetMethodID(activity_class, "hasHardwareKeyboard", "()Z");
++  bool has_keyboard = false;
++  if (method != nullptr) {
++    has_keyboard = env->CallBooleanMethod(activity, method) == JNI_TRUE;
++  }
++  if (env->ExceptionCheck()) {
++    env->ExceptionClear();
++    has_keyboard = false;
++  }
++  env->DeleteLocalRef(activity_class);
++  env->DeleteLocalRef(activity);
++  return has_keyboard ? GHOST_kSuccess : GHOST_kFailure;
++}
++
+ /* Declared by the window manager, which cannot include GHOST's private headers: Python's
+  * `webbrowser` finds no browser on Android, so `WM_OT_platform_url_open` comes here. */
+ extern "C" bool GHOST_android_open_url(const char *url)
+diff --git a/intern/ghost/intern/GHOST_SystemSDL.hh b/intern/ghost/intern/GHOST_SystemSDL.hh
+index 50e37469..84668455 100644
+--- a/intern/ghost/intern/GHOST_SystemSDL.hh
++++ b/intern/ghost/intern/GHOST_SystemSDL.hh
+@@ -67,6 +67,16 @@ class GHOST_SystemSDL : public GHOST_System {
+ #endif
+ #ifdef __ANDROID__
+   static bool SDLCALL backgroundEventWatch(void *userdata, SDL_Event *event);
++
++ public:
++  /**
++   * Succeeds only when text can already be typed, which is to say a hardware keyboard is attached.
++   * SDL's own screen keyboard is not used: Blender only receives ASCII from it as key events, and
++   * the interface falls back to #WM_virtual_keyboard_text_edit_open when this fails.
++   */
++  GHOST_TSuccess popupOnScreenKeyboard(GHOST_IWindow *window) override;
++
++ private:
+ #endif
+ 
+   GHOST_TSuccess init() override;
+@@ -94,6 +104,8 @@ class GHOST_SystemSDL : public GHOST_System {
+ 
+ #ifdef __ANDROID__
+   void processTouchEvent(const SDL_TouchFingerEvent &sdl_sub_evt);
++  /** Turn a finger held still into a right click. Returns true when it did. */
++  bool touchLongPressCheck();
+ 
+   struct TouchPoint {
+     SDL_TouchID touch_id;
+diff --git a/source/blender/editors/interface/interface_handlers.cc b/source/blender/editors/interface/interface_handlers.cc
+index 33531c5b..b966fcba 100644
+--- a/source/blender/editors/interface/interface_handlers.cc
++++ b/source/blender/editors/interface/interface_handlers.cc
+@@ -3981,7 +3981,16 @@ static void textedit_begin(bContext *C, Button *but, HandleButtonData *data)
+    * well would cover the field twice and leave two of them typing into it. Closing it hands
+    * typing back, and the next field opened brings the platform keyboard up as before. */
+   if (!WM_virtual_keyboard_is_open(win)) {
+-    ghost_system->popupOnScreenKeyboard(static_cast<GHOST_IWindow *>(win->runtime->ghostwin));
++    const GHOST_TSuccess has_keyboard = ghost_system->popupOnScreenKeyboard(
++        static_cast<GHOST_IWindow *>(win->runtime->ghostwin));
++#ifdef __ANDROID__
++    /* Without this a tap on a text field shows no keyboard at all on a phone. */
++    if (has_keyboard != GHOST_kSuccess) {
++      WM_virtual_keyboard_text_edit_open(CTX_wm_manager(C), win, &text_edit.edit_string);
++    }
++#else
++    UNUSED_VARS(has_keyboard);
++#endif
+   }
+ 
+ #ifdef WITH_INPUT_IME
+@@ -4055,6 +4064,9 @@ static void textedit_end(bContext *C, Button *but, HandleButtonData *data)
+   ghost_system->hideOnScreenKeyboard(static_cast<GHOST_IWindow *>(win->runtime->ghostwin));
+ 
+   WM_virtual_keyboard_text_edit_end(win);
++#ifdef __ANDROID__
++  WM_virtual_keyboard_text_edit_close(CTX_wm_manager(C), win);
++#endif
+ 
+   /* Free text undo history text blocks. */
+   textedit_undo_stack_destroy(text_edit.undo_stack_text);
+diff --git a/source/blender/windowmanager/WM_api.hh b/source/blender/windowmanager/WM_api.hh
+index c4127ae2..a96c9b45 100644
+--- a/source/blender/windowmanager/WM_api.hh
++++ b/source/blender/windowmanager/WM_api.hh
+@@ -2243,6 +2243,14 @@ void WM_virtual_keyboard_toggle(wmWindowManager *wm, wmWindow *win);
+  */
+ void WM_virtual_keyboard_text_edit_begin(const wmWindow *win, const char *const *string);
+ void WM_virtual_keyboard_text_edit_end(const wmWindow *win);
++/**
++ * Bring the keyboard up for a text field on a device that has no other one. It goes away with the
++ * field, see #WM_virtual_keyboard_text_edit_close; opened from the status bar it stays.
++ */
++void WM_virtual_keyboard_text_edit_open(wmWindowManager *wm,
++                                        wmWindow *win,
++                                        const char *const *string);
++void WM_virtual_keyboard_text_edit_close(wmWindowManager *wm, wmWindow *win);
+ /**
+  * High level function to redraw windows.
+  *
+diff --git a/source/blender/windowmanager/intern/wm_virtual_keyboard.cc b/source/blender/windowmanager/intern/wm_virtual_keyboard.cc
+index f1070041..becffc2a 100644
+--- a/source/blender/windowmanager/intern/wm_virtual_keyboard.cc
++++ b/source/blender/windowmanager/intern/wm_virtual_keyboard.cc
+@@ -95,6 +95,10 @@ enum class VKKind {
+   Layer,
+   Close,
+   Move,
++  /** Steps the height of the panel, for screens where the full one covers too much. */
++  Size,
++  /** Steps how much of the editor behind shows through. */
++  Opacity,
+ };
+ 
+ /* Modifier slots, in the order they are shown. */
+@@ -233,11 +237,12 @@ static const VKKeySpec vk_row_z[] = {
+ static const VKKeySpec vk_row_space[] = {
+     VK_MOD("Ctrl", VK_MOD_CTRL, 1.5f),
+     VK_MOD("Alt", VK_MOD_ALT, 1.5f),
+-    VK_KEY("Space", GHOST_kKeySpace, " ", " ", 6.0f),
++    VK_KEY("Space", GHOST_kKeySpace, " ", " ", 5.0f),
+     VK_PLAIN("←", GHOST_kKeyLeftArrow, 1.0f),
+     VK_PLAIN("↓", GHOST_kKeyDownArrow, 1.0f),
+     VK_PLAIN("↑", GHOST_kKeyUpArrow, 1.0f),
+     VK_PLAIN("→", GHOST_kKeyRightArrow, 1.0f),
++    VK_LAYER("áñ", 2, 1.0f),
+     VK_LAYER("123", 1, 1.0f),
+ };
+ 
+@@ -329,6 +334,56 @@ static const VKKeySpec vk_num_row4[] = {
+     VK_PLAIN("Esc", GHOST_kKeyEsc, 1.0f),
+ };
+ 
++/* Letters with accents, which swap places with the letter block in either orientation. They carry no
++ * key code, only text: there is no shortcut to trigger with them, and borrowing the code of the
++ * plain letter would make "á" outside a text field select everything. The function and number rows
++ * are shared with the letters, so only the rows that differ change when the layer does. */
++static const VKKeySpec vk_accent_row1[] = {
++    VK_KEY("á", GHOST_kKeyUnknown, "á", "Á", 1.4f),
++    VK_KEY("é", GHOST_kKeyUnknown, "é", "É", 1.4f),
++    VK_KEY("í", GHOST_kKeyUnknown, "í", "Í", 1.4f),
++    VK_KEY("ó", GHOST_kKeyUnknown, "ó", "Ó", 1.4f),
++    VK_KEY("ú", GHOST_kKeyUnknown, "ú", "Ú", 1.4f),
++    VK_KEY("ü", GHOST_kKeyUnknown, "ü", "Ü", 1.4f),
++    VK_KEY("ñ", GHOST_kKeyUnknown, "ñ", "Ñ", 1.4f),
++    VK_KEY("ç", GHOST_kKeyUnknown, "ç", "Ç", 1.4f),
++    VK_KEY("¿", GHOST_kKeyUnknown, "¿", "¿", 1.4f),
++    VK_KEY("¡", GHOST_kKeyUnknown, "¡", "¡", 1.4f),
++};
++static const VKKeySpec vk_accent_row2[] = {
++    VK_KEY("à", GHOST_kKeyUnknown, "à", "À", 1.4f),
++    VK_KEY("è", GHOST_kKeyUnknown, "è", "È", 1.4f),
++    VK_KEY("ì", GHOST_kKeyUnknown, "ì", "Ì", 1.4f),
++    VK_KEY("ò", GHOST_kKeyUnknown, "ò", "Ò", 1.4f),
++    VK_KEY("ù", GHOST_kKeyUnknown, "ù", "Ù", 1.4f),
++    VK_KEY("â", GHOST_kKeyUnknown, "â", "Â", 1.4f),
++    VK_KEY("ê", GHOST_kKeyUnknown, "ê", "Ê", 1.4f),
++    VK_KEY("ô", GHOST_kKeyUnknown, "ô", "Ô", 1.4f),
++    VK_KEY("ã", GHOST_kKeyUnknown, "ã", "Ã", 1.4f),
++    VK_KEY("õ", GHOST_kKeyUnknown, "õ", "Õ", 1.4f),
++};
++static const VKKeySpec vk_accent_row3[] = {
++    VK_KEY("ä", GHOST_kKeyUnknown, "ä", "Ä", 1.4f),
++    VK_KEY("ö", GHOST_kKeyUnknown, "ö", "Ö", 1.4f),
++    VK_KEY("ß", GHOST_kKeyUnknown, "ß", "ß", 1.4f),
++    VK_KEY("å", GHOST_kKeyUnknown, "å", "Å", 1.4f),
++    VK_KEY("ø", GHOST_kKeyUnknown, "ø", "Ø", 1.4f),
++    VK_KEY("æ", GHOST_kKeyUnknown, "æ", "Æ", 1.4f),
++    VK_KEY("«", GHOST_kKeyUnknown, "«", "«", 1.4f),
++    VK_KEY("»", GHOST_kKeyUnknown, "»", "»", 1.4f),
++    VK_KEY("°", GHOST_kKeyUnknown, "°", "°", 1.4f),
++    VK_KEY("€", GHOST_kKeyUnknown, "€", "€", 1.4f),
++};
++static const VKKeySpec vk_accent_row_space[] = {
++    VK_LAYER("ABC", 0, 1.5f),
++    VK_MOD("Shift", VK_MOD_SHIFT, 1.5f),
++    VK_KEY("Space", GHOST_kKeySpace, " ", " ", 5.5f),
++    VK_PLAIN("←", GHOST_kKeyLeftArrow, 1.0f),
++    VK_PLAIN("→", GHOST_kKeyRightArrow, 1.0f),
++    VK_PLAIN("Bksp", GHOST_kKeyBackSpace, 1.5f),
++    VK_PLAIN("Enter", GHOST_kKeyEnter, 2.0f),
++};
++
+ #undef VK_KEY
+ #undef VK_PLAIN
+ #undef VK_MOD
+@@ -354,6 +409,16 @@ static const VKRow vk_main_rows[] = {
+     VK_ROW(vk_row_z),
+     VK_ROW(vk_row_space),
+ };
++static const VKRow vk_accent_rows[] = {
++    VK_ROW(vk_row_function),
++    VK_ROW(vk_row_digits),
++    VK_ROW(vk_accent_row1),
++    VK_ROW(vk_accent_row2),
++    VK_ROW(vk_accent_row3),
++    VK_ROW(vk_accent_row_space),
++};
++BLI_STATIC_ASSERT(ARRAY_SIZE(vk_accent_rows) == ARRAY_SIZE(vk_main_rows),
++                  "The two blocks swap places and must have the same number of rows");
+ static const VKRow vk_pad_rows[] = {
+     VK_ROW(vk_pad_row_top),
+     VK_ROW(vk_pad_row0),
+@@ -387,6 +452,10 @@ struct VKPlacedKey {
+ /** Never build a keyboard shorter than this, before the drawable band clamps it. */
+ static const float VK_MIN_HEIGHT = 150.0f;
+ 
++/** The steps of the size and opacity buttons. The first of each is the default. */
++static const float VK_SIZE_STEPS[] = {1.0f, 0.8f, 0.62f};
++static const float VK_OPACITY_STEPS[] = {1.0f, 0.7f, 0.45f};
++
+ struct VirtualKeyboard {
+   bool open = false;
+   wmWindow *win = nullptr;
+@@ -396,7 +465,12 @@ struct VirtualKeyboard {
+   rcti rect = {0, 0, 0, 0};
+   /** How far the panel has been slid up from the bottom of the drawable band. */
+   float offset = 0.0f;
+-  /** 0 letters, 1 numbers. Only used in portrait; landscape shows both at once. */
++  /** Indices into #VK_SIZE_STEPS and #VK_OPACITY_STEPS. Kept while the keyboard is closed. */
++  int size_step = 0;
++  int opacity_step = 0;
++  /** Opened by a text field rather than by the user, so it closes along with the field. */
++  bool opened_by_text_edit = false;
++  /** 0 letters, 1 numbers, 2 accents. Landscape always shows the numbers, so 1 is 0 there. */
+   int layer = 0;
+ 
+   /**
+@@ -628,6 +702,8 @@ static void vk_place_block(Vector<VKPlacedKey> &keys,
+ /* Two keys the layout owns rather than the tables: they exist only while the keyboard is up. */
+ static const VKKeySpec vk_spec_close = {"✕", VKKind::Close, 0, nullptr, nullptr, 1.0f};
+ static const VKKeySpec vk_spec_move = {"↕", VKKind::Move, 0, nullptr, nullptr, 1.0f};
++static const VKKeySpec vk_spec_size = {"⇕", VKKind::Size, 0, nullptr, nullptr, 1.0f};
++static const VKKeySpec vk_spec_opacity = {"◐", VKKind::Opacity, 0, nullptr, nullptr, 1.0f};
+ 
+ static void vk_build_layout(VirtualKeyboard &vk, wmWindow *win)
+ {
+@@ -649,9 +725,10 @@ static void vk_build_layout(VirtualKeyboard &vk, wmWindow *win)
+    * that suits a tall one leaves rows too thin to hit and labels too small to read. */
+   const float fraction = portrait ? 0.32f : 0.45f;
+ 
+-  float height = float(win_h) * fraction;
++  const float size_factor = VK_SIZE_STEPS[vk.size_step];
++  float height = float(win_h) * fraction * size_factor;
+   height = min_ff(height, band_h * 0.9f);
+-  height = max_ff(height, min_ff(VK_MIN_HEIGHT * scale, band_h));
++  height = max_ff(height, min_ff(VK_MIN_HEIGHT * scale * size_factor, band_h));
+   height = min_ff(height, band_h);
+ 
+   const float room = max_ff(0.0f, band_h - height);
+@@ -693,6 +770,22 @@ static void vk_build_layout(VirtualKeyboard &vk, wmWindow *win)
+   move_key.rect.ymax = int(bar_y + bar_h);
+   vk.keys.append(move_key);
+ 
++  /* To the left of the close button, away from it by more than the gap between keys: a slip that
++   * closes the keyboard costs more than one that resizes it. */
++  const VKKeySpec *bar_specs[] = {&vk_spec_size, &vk_spec_opacity};
++  float bar_x = float(close_key.rect.xmin) - button_w * 0.5f;
++  for (const VKKeySpec *spec : bar_specs) {
++    VKPlacedKey bar_key;
++    bar_key.spec = spec;
++    bar_key.rect.xmax = int(bar_x);
++    bar_key.rect.xmin = int(bar_x - button_w);
++    bar_key.rect.ymin = int(bar_y);
++    bar_key.rect.ymax = int(bar_y + bar_h);
++    vk.keys.append(bar_key);
++    bar_x -= button_w + gap * 2.0f;
++  }
++
++  const VKRow *main_rows = (vk.layer == 2) ? vk_accent_rows : vk_main_rows;
+   const float keys_top = bar_y - gap;
+   const float keys_h = max_ff(60.0f, keys_top - (base + pad));
+ 
+@@ -700,7 +793,7 @@ static void vk_build_layout(VirtualKeyboard &vk, wmWindow *win)
+     const float pad_w = min_ff(float(win_w) * 0.27f, keys_h * 1.05f);
+     const float main_w = float(win_w) - pad * 2.0f - pad_w - gap * 2.0f;
+     vk_place_block(
+-        vk.keys, vk_main_rows, ARRAY_SIZE(vk_main_rows), pad, base + pad, main_w, keys_h, gap);
++        vk.keys, main_rows, ARRAY_SIZE(vk_main_rows), pad, base + pad, main_w, keys_h, gap);
+     vk_place_block(vk.keys,
+                    vk_pad_rows,
+                    ARRAY_SIZE(vk_pad_rows),
+@@ -722,7 +815,7 @@ static void vk_build_layout(VirtualKeyboard &vk, wmWindow *win)
+   }
+   else {
+     vk_place_block(vk.keys,
+-                   vk_main_rows,
++                   main_rows,
+                    ARRAY_SIZE(vk_main_rows),
+                    pad,
+                    base + pad,
+@@ -864,6 +957,9 @@ static const float *vk_cap_color(const VirtualKeyboard &vk, int index)
+       return VK_COL_CAP_CLOSE;
+     case VKKind::Move:
+       return vk.moving ? VK_COL_CAP_PRESS : VK_COL_CAP_MOVE;
++    case VKKind::Size:
++    case VKKind::Opacity:
++      return VK_COL_CAP_MOVE;
+     case VKKind::Mod:
+       /* Touch: the lock colour, because on is now always a lock -- a modifier stays down until it
+        * is tapped off. Worth being loud about: a Ctrl left on by accident changes what every
+@@ -882,6 +978,13 @@ static const float *vk_cap_color(const VirtualKeyboard &vk, int index)
+   return VK_COL_CAP;
+ }
+ 
++/** Fade the panel and the caps, never the labels: those have to stay readable over anything. */
++static void vk_color_with_opacity(const VirtualKeyboard &vk, const float color[4], float r_color[4])
++{
++  copy_v4_v4(r_color, color);
++  r_color[3] *= VK_OPACITY_STEPS[vk.opacity_step];
++}
++
+ /** A key whose character is a single lowercase letter, which is all Caps Lock reaches. */
+ static bool vk_key_is_letter(const VKKeySpec &spec)
+ {
+@@ -1027,11 +1130,14 @@ static void vk_draw_cb(const wmWindow *win, void * /*customdata*/)
+ 
+   rctf panel;
+   BLI_rctf_rcti_copy(&panel, &vk.rect);
+-  vk_draw_rect(pos, panel, VK_COL_PANEL);
++  float color[4];
++  vk_color_with_opacity(vk, VK_COL_PANEL, color);
++  vk_draw_rect(pos, panel, color);
+ 
+   rctf edge = panel;
+   edge.ymin = edge.ymax - 2.0f;
+-  vk_draw_rect(pos, edge, VK_COL_PANEL_EDGE);
++  vk_color_with_opacity(vk, VK_COL_PANEL_EDGE, color);
++  vk_draw_rect(pos, edge, color);
+ 
+   for (const int i : vk.keys.index_range()) {
+     rctf cap;
+@@ -1039,7 +1145,8 @@ static void vk_draw_cb(const wmWindow *win, void * /*customdata*/)
+     const float cap_h = BLI_rctf_size_y(&cap);
+     const float radius = cap_h * 0.18f;
+ 
+-    vk_draw_round_rect(pos, cap, radius, vk_cap_color(vk, i));
++    vk_color_with_opacity(vk, vk_cap_color(vk, i), color);
++    vk_draw_round_rect(pos, cap, radius, color);
+   }
+ 
+   immUnbindProgram();
+@@ -1084,7 +1191,8 @@ static void vk_draw_cb(const wmWindow *win, void * /*customdata*/)
+     vk_status_text(vk, win, status, sizeof(status));
+ 
+     const VKPlacedKey &handle = vk.keys[1];
+-    const VKPlacedKey &close = vk.keys[0];
++    /* The leftmost of the buttons on the right, see #vk_build_layout. */
++    const VKPlacedKey &last_button = vk.keys[3];
+     const float bar_h = float(BLI_rcti_size_y(&handle.rect));
+     /* Small on purpose: this is a hint about where the keys are going, not a heading. */
+     const float size = min_ff(bar_h * 0.40f, 11.0f * vk_scale());
+@@ -1092,10 +1200,10 @@ static void vk_draw_cb(const wmWindow *win, void * /*customdata*/)
+     BLF_color4fv(font_id, (vk.text_edit != nullptr) ? VK_COL_TEXT_ON : VK_COL_TEXT_DIM);
+ 
+     const float text_x = float(handle.rect.xmax) + bar_h * 0.5f;
+-    const float avail = float(close.rect.xmin) - bar_h * 0.5f - text_x;
++    const float avail = float(last_button.rect.xmin) - bar_h * 0.5f - text_x;
+ 
+     /* Follow the end of the text once it no longer fits, so what was just typed stays visible and
+-     * nothing ever runs under the close button. */
++     * nothing ever runs under the buttons. */
+     const char *text = status;
+     while (*text != '\0' && BLF_width(font_id, text, strlen(text)) > avail) {
+       text += BLI_str_utf8_size_safe(text);
+@@ -1312,6 +1420,7 @@ static void vk_close(wmWindowManager *wm, wmWindow *win)
+   }
+   vk.open = false;
+   vk.win = nullptr;
++  vk.opened_by_text_edit = false;
+   /* Caps holds for as long as the keyboard is up, and no longer: coming back to a keyboard that
+    * types capitals because of a tap from an earlier session would be a puzzle with no clue on
+    * screen until the first letter arrives wrong. */
+@@ -1367,6 +1476,25 @@ void WM_virtual_keyboard_text_edit_end(const wmWindow *win)
+   }
+ }
+ 
++void WM_virtual_keyboard_text_edit_open(wmWindowManager *wm,
++                                        wmWindow *win,
++                                        const char *const *string)
++{
++  if (g_vk.open) {
++    return;
++  }
++  vk_open(wm, win);
++  g_vk.opened_by_text_edit = true;
++  g_vk.text_edit = string;
++}
++
++void WM_virtual_keyboard_text_edit_close(wmWindowManager *wm, wmWindow *win)
++{
++  if (g_vk.opened_by_text_edit && g_vk.win == win) {
++    vk_close(wm, win);
++  }
++}
++
+ bool WM_virtual_keyboard_is_open(const wmWindow *win)
+ {
+   return g_vk.open && (win == nullptr || g_vk.win == win);
+@@ -1398,6 +1526,7 @@ void wm_virtual_keyboard_window_close(wmWindow *win)
+     g_vk.draw_handle = nullptr;
+     g_vk.open = false;
+     g_vk.win = nullptr;
++    g_vk.opened_by_text_edit = false;
+     /* The window is going away and takes its event state with it, so there is nothing to
+      * release the modifiers to. */
+     g_vk.mods = 0;
+@@ -1441,6 +1570,12 @@ static void vk_release(VirtualKeyboard &vk, wmWindowManager *wm, wmWindow *win)
+         return;
+       case VKKind::Move:
+         break;
++      case VKKind::Size:
++        vk.size_step = (vk.size_step + 1) % ARRAY_SIZE(VK_SIZE_STEPS);
++        break;
++      case VKKind::Opacity:
++        vk.opacity_step = (vk.opacity_step + 1) % ARRAY_SIZE(VK_OPACITY_STEPS);
++        break;
+       case VKKind::Layer:
+         vk.layer = spec.code;
+         break;
+-- 
+2.43.0
+
